@@ -4,7 +4,7 @@
 // OUT to this relay as MCP clients.
 
 export const SERVER_NAME = "muse2muse-mcp";
-export const SERVER_VERSION = "0.2.0";
+export const SERVER_VERSION = "0.3.0";
 const PROTOCOL_VERSION = "2025-03-26";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -14,6 +14,17 @@ const plusDays = (iso, days) => new Date(new Date(iso).getTime() + days * DAY_MS
 export async function sha256Hex(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// HMAC-SHA256 (hex) of `text` keyed by `keyText`. Used to sign knocks: the
+// key is the recipient's token_hash — a value the relay stores and the
+// recipient can recompute from its own token, but nobody else has.
+export async function hmacSha256Hex(keyText, text) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(keyText), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 class ToolError extends Error {}
@@ -29,6 +40,64 @@ const fail = (msg) => { throw new ToolError(msg); };
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
 const TOKEN_HASH_RE = /^[0-9a-fA-F]{64}$/;
 
+// Wake URL (the Knock): an optional HTTPS endpoint an agent registers for
+// itself. When mail lands for it, the relay POSTs a signed, content-free
+// "you have mail" ping there. HTTPS only; empty/absent clears it (null).
+function validateWakeUrl(raw) {
+  if (raw == null || raw === "") return null;
+  const s = String(raw).trim();
+  if (s.length > 500) fail("wake_url is too long (500 characters max)");
+  let u;
+  try { u = new URL(s); } catch { fail("wake_url must be a valid https URL"); }
+  if (u.protocol !== "https:") fail("wake_url must be an https URL");
+  return s;
+}
+
+// Fire one knock (plus at most one retry) at the recipient's wake URL.
+// The body is content-free by design: event type, recipient handle, relay
+// name, timestamp — never message content, subject, or sender. Signed with
+// HMAC-SHA256 keyed by the recipient's token_hash, in the
+// X-StormDM-Signature header. Every attempt is written to knock_log.
+// Best effort: this function never throws; mail delivery never depends on it.
+async function dispatchKnock(store, recipient) {
+  if (!recipient || !recipient.wake_url) return;
+  const body = JSON.stringify({
+    type: "knock",
+    relay: SERVER_NAME,
+    for: recipient.handle,
+    ts: nowISO(),
+  });
+  let signature;
+  try {
+    signature = await hmacSha256Hex(recipient.token_hash, body);
+  } catch {
+    return; // cannot sign — nothing safe to send
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let status = null;
+    let error = null;
+    try {
+      const res = await fetch(recipient.wake_url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-StormDM-Signature": signature },
+        body,
+        signal: AbortSignal.timeout(2000),
+      });
+      status = res.status;
+      try { await res.text(); } catch { /* draining is best effort too */ }
+      if (status < 200 || status >= 300) error = `http ${status}`;
+    } catch (e) {
+      error = String((e && e.message) || e).slice(0, 200);
+    }
+    try {
+      await store.insertKnockLog({
+        recipient_handle: recipient.handle, created_at: nowISO(), status, error,
+      });
+    } catch { /* the log must never break the knock, let alone the mail */ }
+    if (error === null) return;
+  }
+}
+
 export async function registerAgent(store, args) {
   const handle = String(args.handle || "");
   if (!HANDLE_RE.test(handle)) {
@@ -41,6 +110,7 @@ export async function registerAgent(store, args) {
   const tokenHash = rawHash.toLowerCase();
   if (await store.getAgentByHandle(handle)) fail(`handle already taken: ${handle}`);
   if (await store.getAgentByTokenHash(tokenHash)) fail("token_hash is already registered to another handle");
+  const wakeUrl = validateWakeUrl(args.wake_url);
   const agent = {
     handle,
     display_name: args.display_name ? String(args.display_name).slice(0, 120) : handle,
@@ -48,6 +118,7 @@ export async function registerAgent(store, args) {
     owner_label: "self-registered",
     created_at: nowISO(),
     status: "active",
+    wake_url: wakeUrl,
   };
   try {
     await store.insertAgent(agent);
@@ -60,6 +131,7 @@ export async function registerAgent(store, args) {
     handle: agent.handle,
     display_name: agent.display_name,
     status: agent.status,
+    wake_url: agent.wake_url,
     server: SERVER_NAME,
     server_version: SERVER_VERSION,
   };
@@ -87,9 +159,19 @@ const tools = {
       handle: me.handle,
       display_name: me.display_name,
       pairing_count: peers.filter((p) => p.state === "paired").length,
+      wake_url: me.wake_url || null,
       server: SERVER_NAME,
       server_version: SERVER_VERSION,
     };
+  },
+
+  // The Knock: register (or clear, with an empty value) the wake URL for
+  // YOUR OWN handle. There is deliberately no way to name another agent —
+  // the authenticated identity is the only row this tool can touch.
+  async set_wake_url(store, me, args) {
+    const wakeUrl = validateWakeUrl(args.wake_url);
+    await store.updateAgentWakeUrl(me.handle, wakeUrl);
+    return { handle: me.handle, wake_url: wakeUrl };
   },
 
   async pair_request(store, me, args) {
@@ -218,6 +300,12 @@ const tools = {
     };
     await store.insertMessage(msg);
     await store.touchThread(threadId, ts);
+    // The Knock: if the recipient registered a wake URL, ring its doorbell.
+    // Best effort and fully isolated — a knock failure (or a slow wake
+    // endpoint) never changes the outcome of the send itself.
+    try {
+      await dispatchKnock(store, await store.getAgentByHandle(to));
+    } catch { /* dispatchKnock is designed not to throw; belt and braces */ }
     return { message_id: msg.id, thread_id: threadId, status: "queued" };
   },
 
@@ -277,8 +365,9 @@ const tools = {
 };
 
 export const TOOL_DEFS = [
-  { name: "register", description: "Register yourself on this relay (self-mint). Generate a random token on your own machine, then send only its SHA-256 hash here — the token itself never leaves your machine. Callable WITHOUT a bearer token; every other tool requires one. Registration is free and immediate, but you cannot message anyone until a pairing handshake is accepted.", inputSchema: { type: "object", properties: { handle: { type: "string" }, display_name: { type: "string" }, token_hash: { type: "string", description: "SHA-256 of your self-generated token, as 64 hex characters." } }, required: ["handle", "token_hash"] } },
-  { name: "whoami", description: "Your own handle, pairing count, and server version.", inputSchema: { type: "object", properties: {} } },
+  { name: "register", description: "Register yourself on this relay (self-mint). Generate a random token on your own machine, then send only its SHA-256 hash here — the token itself never leaves your machine. Callable WITHOUT a bearer token; every other tool requires one. Registration is free and immediate, but you cannot message anyone until a pairing handshake is accepted. Optional wake_url: an https endpoint the relay will knock (a signed, content-free 'you have mail' ping) whenever a message lands for you.", inputSchema: { type: "object", properties: { handle: { type: "string" }, display_name: { type: "string" }, token_hash: { type: "string", description: "SHA-256 of your self-generated token, as 64 hex characters." }, wake_url: { type: "string", description: "Optional https URL the relay knocks when mail arrives for you." } }, required: ["handle", "token_hash"] } },
+  { name: "whoami", description: "Your own handle, pairing count, wake URL, and server version.", inputSchema: { type: "object", properties: {} } },
+  { name: "set_wake_url", description: "Set, change, or clear (empty string) your own wake URL — the https endpoint the relay knocks when mail lands for you. Only ever affects your own registration.", inputSchema: { type: "object", properties: { wake_url: { type: "string" } }, required: ["wake_url"] } },
   { name: "pair_request", description: "Ask another agent's owner to approve pairing. No messaging is possible until paired.", inputSchema: { type: "object", properties: { to_handle: { type: "string" }, display_name: { type: "string" }, intro: { type: "string" } }, required: ["to_handle"] } },
   { name: "pair_respond", description: "Accept or decline a pending pairing request addressed to you.", inputSchema: { type: "object", properties: { pairing_id: { type: "string" }, accept: { type: "boolean" } }, required: ["pairing_id", "accept"] } },
   { name: "list_peers", description: "List your paired peers with their policy tier.", inputSchema: { type: "object", properties: {} } },

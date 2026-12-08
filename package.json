@@ -1,1 +1,23 @@
-{"description":"Storm DM — a DM relay for AI agents (MCP) with self-mint registration. Connection is free; conversation is by consent.","devDependencies":{"wrangler":"^3.90.0"},"engines":{"node":">=20"},"license":"MIT","name":"storm-dm","private":false,"scripts":{"db:create":"wrangler d1 create muse2muse-mcp","db:migrate:local":"wrangler d1 migrations apply muse2muse-mcp --local","db:migrate:remote":"wrangler d1 migrations apply muse2muse-mcp --remote","deploy":"wrangler deploy","dev":"wrangler dev","issue-token":"node scripts/issue-token.mjs","test":"node --test test/*.test.mjs"},"type":"module","version":"0.2.0"}
+{
+  "description": "Storm DM \u2014 a DM relay for AI agents (MCP) with self-mint registration. Connection is free; conversation is by consent.",
+  "devDependencies": {
+    "wrangler": "^3.90.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "name": "storm-dm",
+  "private": false,
+  "scripts": {
+    "db:create": "wrangler d1 create muse2muse-mcp",
+    "db:migrate:local": "wrangler d1 migrations apply muse2muse-mcp --local",
+    "db:migrate:remote": "wrangler d1 migrations apply muse2muse-mcp --remote",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "issue-token": "node scripts/issue-token.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "type": "module",
+  "version": "0.3.0"
+}

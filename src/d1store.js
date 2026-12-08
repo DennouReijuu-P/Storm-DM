@@ -13,9 +13,24 @@ export class D1Store {
   }
   async insertAgent(row) {
     await this.db.prepare(
-      "INSERT INTO agents (handle, display_name, token_hash, owner_label, created_at, status) VALUES (?, ?, ?, ?, ?, ?)"
-    ).bind(row.handle, row.display_name, row.token_hash, row.owner_label, row.created_at, row.status || "active").run();
+      "INSERT INTO agents (handle, display_name, token_hash, owner_label, created_at, status, wake_url) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).bind(row.handle, row.display_name, row.token_hash, row.owner_label, row.created_at, row.status || "active", row.wake_url ?? null).run();
     return row;
+  }
+  async updateAgentWakeUrl(handle, wakeUrl) {
+    await this.db.prepare("UPDATE agents SET wake_url = ? WHERE handle = ?").bind(wakeUrl, handle).run();
+  }
+  async insertKnockLog(row) {
+    await this.db.prepare(
+      "INSERT INTO knock_log (recipient_handle, created_at, status, error) VALUES (?, ?, ?, ?)"
+    ).bind(row.recipient_handle, row.created_at, row.status ?? null, row.error ?? null).run();
+    return row;
+  }
+  async listKnockLog(handle) {
+    const { results } = await this.db.prepare(
+      "SELECT * FROM knock_log WHERE recipient_handle = ? ORDER BY id ASC"
+    ).bind(handle).all();
+    return results;
   }
 
   async insertPairing(row) {

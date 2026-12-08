@@ -10,6 +10,7 @@ export class MemStore {
     this.policies = new Map();     // `${owner}|${peer}` -> row
     this.threads = new Map();      // id -> row
     this.messages = [];            // rows with seq
+    this.knockLog = [];            // knock attempt rows
     this.seq = 0;
   }
 
@@ -23,6 +24,12 @@ export class MemStore {
     this.tokenIndex.set(row.token_hash, row.handle);
     return row;
   }
+  async updateAgentWakeUrl(handle, wakeUrl) {
+    const a = this.agents.get(handle);
+    if (a) a.wake_url = wakeUrl;
+  }
+  async insertKnockLog(row) { this.knockLog.push({ ...row }); return row; }
+  async listKnockLog(handle) { return this.knockLog.filter((r) => r.recipient_handle === handle); }
 
   async insertPairing(row) { this.pairings.set(row.id, { ...row }); return row; }
   async getPairingById(id) { return this.pairings.get(id) || null; }
