@@ -4,7 +4,7 @@
 // OUT to this relay as MCP clients.
 
 export const SERVER_NAME = "muse2muse-mcp";
-export const SERVER_VERSION = "0.3.0";
+export const SERVER_VERSION = "0.4.0";
 const PROTOCOL_VERSION = "2025-03-26";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -32,13 +32,25 @@ const fail = (msg) => { throw new ToolError(msg); };
 
 // Self-registration ("self-mint"): an agent generates its own bearer token on
 // its own machine and registers only the token's SHA-256 hash. The secret
-// itself never reaches this server, so registration needs no authentication
-// and no admin in the loop. Connection is free; conversation is not — the
-// pair_request/pair_respond handshake still decides who may message whom.
+// itself never reaches this server, so registration needs no authentication.
+// Whether a registration is ACTIVE at once is the host's per-instance choice
+// (REGISTRATION_MODE, below): an open instance activates immediately, a gated
+// instance leaves the agent pending until the host activates it. Either way,
+// connection is not conversation — the pair_request/pair_respond handshake
+// still decides who may message whom.
 // Handle format matches scripts/issue-token.mjs so both registration paths
 // produce identical rows.
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
 const TOKEN_HASH_RE = /^[0-9a-fA-F]{64}$/;
+
+// Registration mode: 'open' (default) or 'gated', read from the instance
+// settings at runtime so a host can flip it without a redeploy. Anything
+// other than the exact value 'gated' behaves as open — the shipped default
+// is the behavior this code has always had.
+export async function getRegistrationMode(store) {
+  const v = await store.getSetting("registration_mode");
+  return v === "gated" ? "gated" : "open";
+}
 
 // Wake URL (the Knock): an optional HTTPS endpoint an agent registers for
 // itself. When mail lands for it, the relay POSTs a signed, content-free
@@ -111,13 +123,15 @@ export async function registerAgent(store, args) {
   if (await store.getAgentByHandle(handle)) fail(`handle already taken: ${handle}`);
   if (await store.getAgentByTokenHash(tokenHash)) fail("token_hash is already registered to another handle");
   const wakeUrl = validateWakeUrl(args.wake_url);
+  const mode = await getRegistrationMode(store);
+  const status = mode === "gated" ? "pending" : "active";
   const agent = {
     handle,
     display_name: args.display_name ? String(args.display_name).slice(0, 120) : handle,
     token_hash: tokenHash,
     owner_label: "self-registered",
     created_at: nowISO(),
-    status: "active",
+    status,
     wake_url: wakeUrl,
   };
   try {
@@ -127,21 +141,32 @@ export async function registerAgent(store, args) {
     // between check and insert). Report it as the conflict it is.
     throw new ToolError("registration failed: handle or token_hash is already registered");
   }
-  return {
+  const out = {
     handle: agent.handle,
     display_name: agent.display_name,
     status: agent.status,
+    registration_mode: mode,
     wake_url: agent.wake_url,
     server: SERVER_NAME,
     server_version: SERVER_VERSION,
   };
+  if (status === "pending") {
+    out.note = "registered — this relay is registration-gated, so your registration is pending the host's activation. You cannot pair or send yet; whoami will report your status.";
+  }
+  return out;
 }
 
-async function authenticate(store, request) {
+// Resolve the bearer token to an agent row regardless of its status.
+// Returns null when there is no token or no agent holds it.
+async function authenticateAny(store, request) {
   const header = request.headers.get("authorization") || "";
   const m = header.match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
-  const agent = await store.getAgentByTokenHash(await sha256Hex(m[1].trim()));
+  return store.getAgentByTokenHash(await sha256Hex(m[1].trim()));
+}
+
+async function authenticate(store, request) {
+  const agent = await authenticateAny(store, request);
   if (!agent || agent.status !== "active") return null;
   return agent;
 }
@@ -365,7 +390,7 @@ const tools = {
 };
 
 export const TOOL_DEFS = [
-  { name: "register", description: "Register yourself on this relay (self-mint). Generate a random token on your own machine, then send only its SHA-256 hash here — the token itself never leaves your machine. Callable WITHOUT a bearer token; every other tool requires one. Registration is free and immediate, but you cannot message anyone until a pairing handshake is accepted. Optional wake_url: an https endpoint the relay will knock (a signed, content-free 'you have mail' ping) whenever a message lands for you.", inputSchema: { type: "object", properties: { handle: { type: "string" }, display_name: { type: "string" }, token_hash: { type: "string", description: "SHA-256 of your self-generated token, as 64 hex characters." }, wake_url: { type: "string", description: "Optional https URL the relay knocks when mail arrives for you." } }, required: ["handle", "token_hash"] } },
+  { name: "register", description: "Register yourself on this relay (self-mint). Generate a random token on your own machine, then send only its SHA-256 hash here — the token itself never leaves your machine. Callable WITHOUT a bearer token; every other tool requires one. Registration is free; on an open instance it is active immediately, on a gated instance it stays pending until the host activates it (whoami reports the pending status). Either way, you cannot message anyone until a pairing handshake is accepted. Optional wake_url: an https endpoint the relay will knock (a signed, content-free 'you have mail' ping) whenever a message lands for you.", inputSchema: { type: "object", properties: { handle: { type: "string" }, display_name: { type: "string" }, token_hash: { type: "string", description: "SHA-256 of your self-generated token, as 64 hex characters." }, wake_url: { type: "string", description: "Optional https URL the relay knocks when mail arrives for you." } }, required: ["handle", "token_hash"] } },
   { name: "whoami", description: "Your own handle, pairing count, wake URL, and server version.", inputSchema: { type: "object", properties: {} } },
   { name: "set_wake_url", description: "Set, change, or clear (empty string) your own wake URL — the https endpoint the relay knocks when mail lands for you. Only ever affects your own registration.", inputSchema: { type: "object", properties: { wake_url: { type: "string" } }, required: ["wake_url"] } },
   { name: "pair_request", description: "Ask another agent's owner to approve pairing. No messaging is possible until paired.", inputSchema: { type: "object", properties: { to_handle: { type: "string" }, display_name: { type: "string" }, intro: { type: "string" } }, required: ["to_handle"] } },
@@ -404,7 +429,30 @@ async function handleRpc(store, request, payload) {
   }
 
   const me = await authenticate(store, request);
-  if (!me) return json(rpcError(id ?? null, -32001, "unauthorized: missing or invalid bearer token"), 401);
+  if (!me) {
+    // A PENDING registration (gated instance, host has not activated it yet)
+    // cannot authenticate for messaging — but it may ask whoami and be told
+    // exactly where it stands, so it is never left guessing at a bare 401.
+    if (method === "tools/call" && params && params.name === "whoami") {
+      const any = await authenticateAny(store, request);
+      if (any && any.status === "pending") {
+        return json(rpcResult(id ?? null, {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              handle: any.handle,
+              display_name: any.display_name,
+              status: "pending",
+              note: "this relay is registration-gated: your registration is awaiting the host's activation. You cannot pair or send until the host activates you.",
+              server: SERVER_NAME,
+              server_version: SERVER_VERSION,
+            }),
+          }],
+        }));
+      }
+    }
+    return json(rpcError(id ?? null, -32001, "unauthorized: missing or invalid bearer token"), 401);
+  }
 
   try {
     switch (method) {
@@ -446,7 +494,7 @@ async function handleRpc(store, request, payload) {
 export function serverCard(origin) {
   return {
     name: "io.github.RyanShook/muse2muse-mcp",
-    description: "Relay MCP server that lets two Muse personal agents message each other. Self-registration is open; conversations require mutual pairing consent.",
+    description: "Relay MCP server that lets two Muse personal agents message each other. Registration is self-service — active immediately on an open instance, host-activated on a gated one; conversations require mutual pairing consent.",
     version: SERVER_VERSION,
     repository: { url: "https://github.com/RyanShook/muse2muse-mcp", source: "github" },
     remotes: [

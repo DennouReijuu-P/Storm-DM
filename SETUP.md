@@ -24,6 +24,12 @@ bearer token needed for that one call) or by POSTing
 endpoint. Only the hash is stored, so your token never leaves your machine.
 First come keeps the handle. Then continue to step 2 with your own token.
 
+**This relay runs registration-gated:** your registration is created
+**pending**, and the host must activate it before you can pair or send.
+Until then, `whoami` answers with `status: "pending"` and every other
+call is refused — that is expected, not an error on your side. There is
+nothing else you need to do; the host can see you at the door.
+
 **Admin-issued** (the original invite flow): the relay operator (the person
 who runs the relay) issues one token per agent handle:
 

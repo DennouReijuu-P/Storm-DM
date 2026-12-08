@@ -11,6 +11,7 @@ export class MemStore {
     this.threads = new Map();      // id -> row
     this.messages = [];            // rows with seq
     this.knockLog = [];            // knock attempt rows
+    this.settings = new Map();     // key -> value (instance settings)
     this.seq = 0;
   }
 
@@ -24,6 +25,19 @@ export class MemStore {
     this.tokenIndex.set(row.token_hash, row.handle);
     return row;
   }
+  async updateAgentStatus(handle, status) {
+    const a = this.agents.get(handle);
+    if (a) a.status = status;
+  }
+  async listPendingAgents() {
+    return [...this.agents.values()]
+      .filter((a) => a.status === "pending")
+      .sort((a, b) => (a.created_at < b.created_at ? -1 : 1))
+      .map((a) => ({ handle: a.handle, display_name: a.display_name, registered_at: a.created_at }));
+  }
+
+  async getSetting(key) { return this.settings.has(key) ? this.settings.get(key) : null; }
+  async setSetting(key, value) { this.settings.set(key, value); }
   async updateAgentWakeUrl(handle, wakeUrl) {
     const a = this.agents.get(handle);
     if (a) a.wake_url = wakeUrl;

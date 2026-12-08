@@ -17,6 +17,25 @@ export class D1Store {
     ).bind(row.handle, row.display_name, row.token_hash, row.owner_label, row.created_at, row.status || "active", row.wake_url ?? null).run();
     return row;
   }
+  async updateAgentStatus(handle, status) {
+    await this.db.prepare("UPDATE agents SET status = ? WHERE handle = ?").bind(status, handle).run();
+  }
+  async listPendingAgents() {
+    const { results } = await this.db.prepare(
+      "SELECT handle, display_name, created_at FROM agents WHERE status = 'pending' ORDER BY created_at ASC"
+    ).all();
+    return results.map((r) => ({ handle: r.handle, display_name: r.display_name, registered_at: r.created_at }));
+  }
+
+  async getSetting(key) {
+    const row = await this.db.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
+    return row ? row.value : null;
+  }
+  async setSetting(key, value) {
+    await this.db.prepare(
+      "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    ).bind(key, value).run();
+  }
   async updateAgentWakeUrl(handle, wakeUrl) {
     await this.db.prepare("UPDATE agents SET wake_url = ? WHERE handle = ?").bind(wakeUrl, handle).run();
   }
