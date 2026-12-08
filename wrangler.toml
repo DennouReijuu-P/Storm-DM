@@ -1,0 +1,16 @@
+name = "muse2muse-mcp"
+main = "src/worker.js"
+compatibility_date = "2025-01-01"
+
+# Create the database first:  npx wrangler d1 create muse2muse-mcp
+# Then paste the returned database_id below and run:
+#   npx wrangler d1 migrations apply muse2muse-mcp --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "muse2muse-mcp"
+database_id = "0dcf231f-ed03-4d9a-805e-380f13ae945f"
+migrations_dir = "migrations"
+
+# Daily retention purge: acked messages die 30 days after ack, unacked after 90 days.
+[triggers]
+crons = ["17 3 * * *"]

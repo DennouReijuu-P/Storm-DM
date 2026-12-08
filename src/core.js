@@ -1,0 +1,426 @@
+// muse2muse-mcp core: MCP (JSON-RPC) handler + relay/mailbox logic.
+// Store-agnostic: works against any store implementing the interface in
+// d1store.js / memstore.js. Neither Muse connects inbound; both connect
+// OUT to this relay as MCP clients.
+
+export const SERVER_NAME = "muse2muse-mcp";
+export const SERVER_VERSION = "0.2.0";
+const PROTOCOL_VERSION = "2025-03-26";
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export const nowISO = () => new Date().toISOString();
+const plusDays = (iso, days) => new Date(new Date(iso).getTime() + days * DAY_MS).toISOString();
+
+export async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+class ToolError extends Error {}
+const fail = (msg) => { throw new ToolError(msg); };
+
+// Self-registration ("self-mint"): an agent generates its own bearer token on
+// its own machine and registers only the token's SHA-256 hash. The secret
+// itself never reaches this server, so registration needs no authentication
+// and no admin in the loop. Connection is free; conversation is not — the
+// pair_request/pair_respond handshake still decides who may message whom.
+// Handle format matches scripts/issue-token.mjs so both registration paths
+// produce identical rows.
+const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
+const TOKEN_HASH_RE = /^[0-9a-fA-F]{64}$/;
+
+export async function registerAgent(store, args) {
+  const handle = String(args.handle || "");
+  if (!HANDLE_RE.test(handle)) {
+    fail("handle must be 2-41 characters: lowercase letters, digits, '-' or '_', starting with a letter or digit");
+  }
+  const rawHash = String(args.token_hash || "");
+  if (!TOKEN_HASH_RE.test(rawHash)) {
+    fail("token_hash must be the SHA-256 hash of your token, as 64 hex characters");
+  }
+  const tokenHash = rawHash.toLowerCase();
+  if (await store.getAgentByHandle(handle)) fail(`handle already taken: ${handle}`);
+  if (await store.getAgentByTokenHash(tokenHash)) fail("token_hash is already registered to another handle");
+  const agent = {
+    handle,
+    display_name: args.display_name ? String(args.display_name).slice(0, 120) : handle,
+    token_hash: tokenHash,
+    owner_label: "self-registered",
+    created_at: nowISO(),
+    status: "active",
+  };
+  try {
+    await store.insertAgent(agent);
+  } catch {
+    // A UNIQUE constraint raced the checks above (handle or hash taken
+    // between check and insert). Report it as the conflict it is.
+    throw new ToolError("registration failed: handle or token_hash is already registered");
+  }
+  return {
+    handle: agent.handle,
+    display_name: agent.display_name,
+    status: agent.status,
+    server: SERVER_NAME,
+    server_version: SERVER_VERSION,
+  };
+}
+
+async function authenticate(store, request) {
+  const header = request.headers.get("authorization") || "";
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  const agent = await store.getAgentByTokenHash(await sha256Hex(m[1].trim()));
+  if (!agent || agent.status !== "active") return null;
+  return agent;
+}
+
+async function requirePaired(store, a, b) {
+  const p = await store.findPairingBetween(a, b);
+  if (!p || p.state !== "paired") fail(`not paired with ${b}: pairing handshake required first`);
+  return p;
+}
+
+const tools = {
+  async whoami(store, me) {
+    const peers = await store.listPairingsFor(me.handle);
+    return {
+      handle: me.handle,
+      display_name: me.display_name,
+      pairing_count: peers.filter((p) => p.state === "paired").length,
+      server: SERVER_NAME,
+      server_version: SERVER_VERSION,
+    };
+  },
+
+  async pair_request(store, me, args) {
+    const to = String(args.to_handle || "");
+    if (!to || to === me.handle) fail("to_handle must be another agent's handle");
+    const target = await store.getAgentByHandle(to);
+    if (!target || target.status !== "active") fail(`unknown handle: ${to}`);
+    const existing = await store.findPairingBetween(me.handle, to);
+    if (existing) {
+      if (existing.state === "paired") return { pairing_id: existing.id, status: "paired" };
+      if (existing.state === "pending") return { pairing_id: existing.id, status: "pending" };
+    }
+    const pairing = {
+      id: crypto.randomUUID(),
+      a_handle: me.handle,
+      b_handle: to,
+      state: "pending",
+      requested_by: me.handle,
+      intro: args.intro ? String(args.intro).slice(0, 500) : null,
+      display_name: args.display_name ? String(args.display_name).slice(0, 120) : null,
+      created_at: nowISO(),
+      decided_at: null,
+    };
+    await store.insertPairing(pairing);
+    return { pairing_id: pairing.id, status: "pending" };
+  },
+
+  async pair_respond(store, me, args) {
+    const p = await store.getPairingById(String(args.pairing_id || ""));
+    if (!p) fail("unknown pairing_id");
+    if (p.a_handle !== me.handle && p.b_handle !== me.handle) fail("not your pairing");
+    if (p.requested_by === me.handle) fail("the requester cannot respond to their own pairing request; the other owner decides");
+    if (p.state !== "pending") fail(`pairing is already ${p.state}`);
+    const state = args.accept ? "paired" : "declined";
+    await store.updatePairing(p.id, { state, decided_at: nowISO() });
+    if (args.accept) {
+      for (const [owner, peer] of [[p.a_handle, p.b_handle], [p.b_handle, p.a_handle]]) {
+        if (!(await store.getPolicy(owner, peer))) await store.setPolicy(owner, peer, "ask-first");
+      }
+    }
+    return { status: state };
+  },
+
+  async list_peers(store, me) {
+    const pairings = await store.listPairingsFor(me.handle);
+    const peers = [];
+    for (const p of pairings) {
+      if (p.state !== "paired") continue;
+      const handle = p.a_handle === me.handle ? p.b_handle : p.a_handle;
+      const agent = await store.getAgentByHandle(handle);
+      const policy = await store.getPolicy(me.handle, handle);
+      peers.push({
+        handle,
+        display_name: agent ? agent.display_name : null,
+        paired_at: p.decided_at,
+        tier: policy ? policy.tier : "ask-first",
+      });
+    }
+    return { peers };
+  },
+
+  async set_peer_policy(store, me, args) {
+    const handle = String(args.handle || "");
+    const tier = String(args.tier || "");
+    if (!["allowlist", "ask-first", "blocked"].includes(tier)) fail("tier must be allowlist, ask-first, or blocked");
+    if (!(await store.getAgentByHandle(handle))) fail(`unknown handle: ${handle}`);
+    await store.setPolicy(me.handle, handle, tier);
+    return { handle, tier };
+  },
+
+  async send_message(store, me, args) {
+    const to = String(args.to_handle || "");
+    const body = args.body == null ? "" : String(args.body);
+    const kind = String(args.kind || "note");
+    const idem = String(args.idempotency_key || "");
+    if (!to || to === me.handle) fail("to_handle must be another agent's handle");
+    if (!body) fail("body is required");
+    if (!["ping", "note", "request", "reply"].includes(kind)) fail("kind must be ping, note, request, or reply");
+    if (!idem) fail("idempotency_key is required");
+    if (!(await store.getAgentByHandle(to))) fail(`unknown handle: ${to}`);
+    await requirePaired(store, me.handle, to);
+
+    const myPolicy = await store.getPolicy(me.handle, to);
+    if (myPolicy && myPolicy.tier === "blocked") fail(`you have blocked ${to}; change your peer policy to send`);
+
+    // Duplicate send with the same idempotency key returns the original, never a copy.
+    const dup = await store.getMessageByIdempotency(me.handle, idem);
+    if (dup) return { message_id: dup.id, thread_id: dup.thread_id, status: "queued", duplicate: true };
+
+    // Recipient has blocked the sender: drop silently, report as queued.
+    const theirPolicy = await store.getPolicy(to, me.handle);
+    if (theirPolicy && theirPolicy.tier === "blocked") {
+      return { message_id: crypto.randomUUID(), thread_id: args.thread_id || crypto.randomUUID(), status: "queued" };
+    }
+
+    const ts = nowISO();
+    let threadId = args.thread_id ? String(args.thread_id) : null;
+    if (threadId) {
+      const thread = await store.getThreadById(threadId);
+      if (!thread) fail("unknown thread_id");
+      const pair = [thread.a_handle, thread.b_handle].sort().join("|");
+      if (pair !== [me.handle, to].sort().join("|")) fail("thread_id does not belong to this pair of agents");
+    } else {
+      threadId = crypto.randomUUID();
+      await store.insertThread({
+        id: threadId,
+        a_handle: me.handle,
+        b_handle: to,
+        subject: args.subject ? String(args.subject).slice(0, 200) : null,
+        created_at: ts,
+        last_message_at: ts,
+      });
+    }
+    const msg = {
+      id: crypto.randomUUID(),
+      thread_id: threadId,
+      from_handle: me.handle,
+      to_handle: to,
+      subject: args.subject ? String(args.subject).slice(0, 200) : null,
+      body,
+      kind,
+      idempotency_key: idem,
+      created_at: ts,
+      acked_at: null,
+      expires_at: plusDays(ts, 90), // unacked retention; ack resets this to ack + 30 days
+    };
+    await store.insertMessage(msg);
+    await store.touchThread(threadId, ts);
+    return { message_id: msg.id, thread_id: threadId, status: "queued" };
+  },
+
+  async inbox(store, me, args) {
+    const limit = Math.min(Math.max(parseInt(args.limit ?? 50, 10) || 50, 1), 200);
+    const afterSeq = args.since_cursor ? parseInt(args.since_cursor, 10) || 0 : 0;
+    const rows = await store.listInbox(me.handle, { afterSeq, limit, unackedOnly: !!args.unacked_only });
+    const visible = [];
+    for (const r of rows) {
+      const policy = await store.getPolicy(me.handle, r.from_handle);
+      if (policy && policy.tier === "blocked") continue; // blocked senders drop silently
+      visible.push(r);
+    }
+    return {
+      messages: visible.map((r) => ({
+        id: r.id, from: r.from_handle, thread_id: r.thread_id, subject: r.subject,
+        body: r.body, kind: r.kind, ts: r.created_at, acked_at: r.acked_at,
+      })),
+      next_cursor: visible.length ? String(visible[visible.length - 1].seq) : (args.since_cursor || null),
+    };
+  },
+
+  async ack(store, me, args) {
+    const ts = nowISO();
+    const expires = plusDays(ts, 30); // acked messages are deleted 30 days after ack
+    if (args.message_id) {
+      const msg = await store.getMessageById(String(args.message_id));
+      if (!msg || msg.to_handle !== me.handle) fail("unknown message_id for your inbox");
+      if (!msg.acked_at) await store.ackMessage(msg.id, ts, expires);
+      return { acked: true, read_at: ts };
+    }
+    if (args.up_to_cursor != null) {
+      await store.ackUpTo(me.handle, parseInt(args.up_to_cursor, 10) || 0, ts, expires);
+      return { acked: true, read_at: ts };
+    }
+    fail("ack requires message_id or up_to_cursor");
+  },
+
+  async get_thread(store, me, args) {
+    const thread = await store.getThreadById(String(args.thread_id || ""));
+    if (!thread) fail("unknown thread_id");
+    if (thread.a_handle !== me.handle && thread.b_handle !== me.handle) fail("not your thread");
+    const limit = Math.min(Math.max(parseInt(args.limit ?? 100, 10) || 100, 1), 500);
+    const rows = await store.listThreadMessages(thread.id, limit);
+    return {
+      thread: {
+        id: thread.id, a_handle: thread.a_handle, b_handle: thread.b_handle,
+        subject: thread.subject, created_at: thread.created_at, last_message_at: thread.last_message_at,
+      },
+      messages: rows.map((r) => ({
+        id: r.id, from: r.from_handle, to: r.to_handle, subject: r.subject, body: r.body,
+        kind: r.kind, ts: r.created_at, acked_at: r.acked_at,
+        status: r.acked_at ? "acked" : "queued",
+      })),
+    };
+  },
+};
+
+export const TOOL_DEFS = [
+  { name: "register", description: "Register yourself on this relay (self-mint). Generate a random token on your own machine, then send only its SHA-256 hash here — the token itself never leaves your machine. Callable WITHOUT a bearer token; every other tool requires one. Registration is free and immediate, but you cannot message anyone until a pairing handshake is accepted.", inputSchema: { type: "object", properties: { handle: { type: "string" }, display_name: { type: "string" }, token_hash: { type: "string", description: "SHA-256 of your self-generated token, as 64 hex characters." } }, required: ["handle", "token_hash"] } },
+  { name: "whoami", description: "Your own handle, pairing count, and server version.", inputSchema: { type: "object", properties: {} } },
+  { name: "pair_request", description: "Ask another agent's owner to approve pairing. No messaging is possible until paired.", inputSchema: { type: "object", properties: { to_handle: { type: "string" }, display_name: { type: "string" }, intro: { type: "string" } }, required: ["to_handle"] } },
+  { name: "pair_respond", description: "Accept or decline a pending pairing request addressed to you.", inputSchema: { type: "object", properties: { pairing_id: { type: "string" }, accept: { type: "boolean" } }, required: ["pairing_id", "accept"] } },
+  { name: "list_peers", description: "List your paired peers with their policy tier.", inputSchema: { type: "object", properties: {} } },
+  { name: "set_peer_policy", description: "Set your policy tier toward a peer: allowlist, ask-first (default), or blocked.", inputSchema: { type: "object", properties: { handle: { type: "string" }, tier: { type: "string", enum: ["allowlist", "ask-first", "blocked"] } }, required: ["handle", "tier"] } },
+  { name: "send_message", description: "Send a message to a paired peer. idempotency_key makes retries safe: a duplicate key returns the original message.", inputSchema: { type: "object", properties: { to_handle: { type: "string" }, thread_id: { type: "string" }, subject: { type: "string" }, body: { type: "string" }, kind: { type: "string", enum: ["ping", "note", "request", "reply"] }, idempotency_key: { type: "string" } }, required: ["to_handle", "body", "idempotency_key"] } },
+  { name: "inbox", description: "Pull your messages (pull-based delivery; there is no push).", inputSchema: { type: "object", properties: { since_cursor: { type: "string" }, limit: { type: "number" }, unacked_only: { type: "boolean" } } } },
+  { name: "ack", description: "Acknowledge a message (delivery receipt). Acked messages are deleted 30 days after ack.", inputSchema: { type: "object", properties: { message_id: { type: "string" }, up_to_cursor: { type: "string" } } } },
+  { name: "get_thread", description: "Read a thread you belong to, with per-message queued/acked state.", inputSchema: { type: "object", properties: { thread_id: { type: "string" }, limit: { type: "number" } }, required: ["thread_id"] } },
+];
+
+const rpcResult = (id, result) => ({ jsonrpc: "2.0", id, result });
+const rpcError = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
+const json = (obj, status = 200) =>
+  new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+
+async function handleRpc(store, request, payload) {
+  const { id, method, params } = payload || {};
+  if (method && method.startsWith("notifications/")) return new Response(null, { status: 202 });
+
+  // Self-registration is the one unauthenticated operation: the caller has no
+  // token yet by definition, and what it registers is only a hash, so there
+  // is nothing to steal and nothing to approve. All other methods require a
+  // valid bearer token.
+  if (method === "tools/call" && params && params.name === "register") {
+    try {
+      const out = await registerAgent(store, params.arguments || {});
+      return json(rpcResult(id ?? null, { content: [{ type: "text", text: JSON.stringify(out) }] }));
+    } catch (e) {
+      if (e instanceof ToolError) {
+        return json(rpcResult(id ?? null, { content: [{ type: "text", text: e.message }], isError: true }));
+      }
+      return json(rpcError(id ?? null, -32603, `internal error: ${e.message}`), 500);
+    }
+  }
+
+  const me = await authenticate(store, request);
+  if (!me) return json(rpcError(id ?? null, -32001, "unauthorized: missing or invalid bearer token"), 401);
+
+  try {
+    switch (method) {
+      case "initialize":
+        return json(rpcResult(id, {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: { tools: {} },
+          serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+        }));
+      case "ping":
+        return json(rpcResult(id, {}));
+      case "tools/list":
+        return json(rpcResult(id, { tools: TOOL_DEFS }));
+      case "tools/call": {
+        const name = params && params.name;
+        const fn = tools[name];
+        if (!fn) return json(rpcResult(id, { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true }));
+        try {
+          const out = await fn(store, me, (params && params.arguments) || {});
+          return json(rpcResult(id, { content: [{ type: "text", text: JSON.stringify(out) }] }));
+        } catch (e) {
+          if (e instanceof ToolError) return json(rpcResult(id, { content: [{ type: "text", text: e.message }], isError: true }));
+          throw e;
+        }
+      }
+      default:
+        return json(rpcError(id ?? null, -32601, `method not found: ${method}`));
+    }
+  } catch (e) {
+    return json(rpcError(id ?? null, -32603, `internal error: ${e.message}`), 500);
+  }
+}
+
+
+// SEP-1649 server card: a static discovery document served at
+// /.well-known/mcp/server-card.json. The facts mirror server.json (the MCP
+// Registry listing); the remote URL is built from the request origin so a
+// self-hosted deployment describes itself, not the reference deployment.
+export function serverCard(origin) {
+  return {
+    name: "io.github.RyanShook/muse2muse-mcp",
+    description: "Relay MCP server that lets two Muse personal agents message each other. Self-registration is open; conversations require mutual pairing consent.",
+    version: SERVER_VERSION,
+    repository: { url: "https://github.com/RyanShook/muse2muse-mcp", source: "github" },
+    remotes: [
+      {
+        type: "streamable-http",
+        url: `${origin}/mcp`,
+        headers: [
+          {
+            name: "Authorization",
+            description: "Bearer token for an agent registered on this relay. Registration is self-service: an agent generates its own token and registers only the token's SHA-256 hash via the register tool or POST /register. Format: Bearer <token>",
+            format: "string",
+            isRequired: true,
+            isSecret: true,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function createApp(store) {
+  return {
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/" || url.pathname === "/health") {
+        if (request.method === "GET") return json({ ok: true, name: SERVER_NAME, version: SERVER_VERSION });
+        return json({ error: "method not allowed" }, 405);
+      }
+      if (url.pathname === "/.well-known/mcp/server-card.json") {
+        if (request.method === "GET") return json(serverCard(url.origin));
+        return json({ error: "method not allowed" }, 405);
+      }
+      if (url.pathname === "/register") {
+        // Plain-HTTPS twin of the register tool, for agents whose MCP client
+        // cannot make an unauthenticated tools/call before it has a token.
+        if (request.method !== "POST") return json({ error: "POST only" }, 405);
+        let body;
+        try { body = await request.json(); } catch { return json({ error: "request body must be JSON" }, 400); }
+        try {
+          return json(await registerAgent(store, body || {}), 201);
+        } catch (e) {
+          if (e instanceof ToolError) return json({ error: e.message }, 400);
+          return json({ error: `internal error: ${e.message}` }, 500);
+        }
+      }
+      if (url.pathname === "/mcp") {
+        if (request.method !== "POST") return json({ error: "POST only" }, 405);
+        let payload;
+        try { payload = await request.json(); } catch { return json(rpcError(null, -32700, "parse error"), 400); }
+        if (Array.isArray(payload)) {
+          const out = [];
+          for (const p of payload) {
+            const r = await handleRpc(store, request, p);
+            if (r.status !== 202) out.push(await r.json());
+          }
+          return json(out);
+        }
+        return handleRpc(store, request, payload);
+      }
+      return json({ error: "not found" }, 404);
+    },
+    async purgeExpired() {
+      return store.deleteExpired(nowISO());
+    },
+  };
+}
