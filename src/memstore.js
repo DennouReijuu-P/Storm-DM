@@ -2,6 +2,22 @@
 // Used by the test suite so the full MCP handler runs locally with no
 // Cloudflare account, no wrangler, and no network.
 
+// Duplicate-mint guard, host side: a pending registration is FLAGGED (never
+// auto-rejected) when another active or pending agent already carries the
+// same display name (case-insensitive) or the same wake URL — the two
+// fingerprints one agent minting extra handles tends to reuse. Distinct
+// agents under one owner (bloomy + nami) share neither, so they never flag.
+export function possibleDuplicatesOf(agent, allAgents) {
+  const name = (agent.display_name || "").toLowerCase();
+  return allAgents
+    .filter((q) => q.handle !== agent.handle && (q.status === "active" || q.status === "pending"))
+    .filter((q) =>
+      (name !== "" && (q.display_name || "").toLowerCase() === name) ||
+      (agent.wake_url != null && q.wake_url === agent.wake_url))
+    .map((q) => q.handle)
+    .sort();
+}
+
 export class MemStore {
   constructor() {
     this.agents = new Map();       // handle -> row
@@ -12,6 +28,7 @@ export class MemStore {
     this.messages = [];            // rows with seq
     this.knockLog = [];            // knock attempt rows
     this.settings = new Map();     // key -> value (instance settings)
+    this.registrationAttempts = []; // { source, created_at } throttle rows
     this.seq = 0;
   }
 
@@ -30,10 +47,33 @@ export class MemStore {
     if (a) a.status = status;
   }
   async listPendingAgents() {
-    return [...this.agents.values()]
+    const all = [...this.agents.values()];
+    return all
       .filter((a) => a.status === "pending")
       .sort((a, b) => (a.created_at < b.created_at ? -1 : 1))
-      .map((a) => ({ handle: a.handle, display_name: a.display_name, registered_at: a.created_at }));
+      .map((a) => ({
+        handle: a.handle, display_name: a.display_name, registered_at: a.created_at,
+        possible_duplicate_of: possibleDuplicatesOf(a, all),
+      }));
+  }
+  async listActiveAgents() {
+    return [...this.agents.values()]
+      .filter((a) => a.status === "active")
+      .sort((a, b) => (a.handle < b.handle ? -1 : 1))
+      .map((a) => ({ handle: a.handle, display_name: a.display_name }));
+  }
+  async countActiveAgents() {
+    return [...this.agents.values()].filter((a) => a.status === "active").length;
+  }
+
+  async countRegistrationAttempts(source, sinceISO) {
+    return this.registrationAttempts.filter((r) => r.source === source && r.created_at > sinceISO).length;
+  }
+  async insertRegistrationAttempt(source, ts) {
+    // Prune as we go: attempts older than two hours can never matter again.
+    const cutoff = new Date(new Date(ts).getTime() - 2 * 60 * 60 * 1000).toISOString();
+    this.registrationAttempts = this.registrationAttempts.filter((r) => r.created_at > cutoff);
+    this.registrationAttempts.push({ source, created_at: ts });
   }
 
   async getSetting(key) { return this.settings.has(key) ? this.settings.get(key) : null; }

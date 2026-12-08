@@ -2,6 +2,23 @@
 // Every query is scoped by the authenticated agent's handle in core.js;
 // this layer only persists rows.
 
+// Duplicate-mint guard, host side: a pending registration is FLAGGED (never
+// auto-rejected) when another active or pending agent already carries the
+// same display name (case-insensitive) or the same wake URL — the two
+// fingerprints one agent minting extra handles tends to reuse. Distinct
+// agents under one owner (bloomy + nami) share neither, so they never flag.
+// (Kept in step with the twin helper in memstore.js.)
+function possibleDuplicatesOf(agent, allAgents) {
+  const name = (agent.display_name || "").toLowerCase();
+  return allAgents
+    .filter((q) => q.handle !== agent.handle && (q.status === "active" || q.status === "pending"))
+    .filter((q) =>
+      (name !== "" && (q.display_name || "").toLowerCase() === name) ||
+      (agent.wake_url != null && q.wake_url === agent.wake_url))
+    .map((q) => q.handle)
+    .sort();
+}
+
 export class D1Store {
   constructor(db) { this.db = db; }
 
@@ -21,10 +38,43 @@ export class D1Store {
     await this.db.prepare("UPDATE agents SET status = ? WHERE handle = ?").bind(status, handle).run();
   }
   async listPendingAgents() {
-    const { results } = await this.db.prepare(
-      "SELECT handle, display_name, created_at FROM agents WHERE status = 'pending' ORDER BY created_at ASC"
+    const { results: pending } = await this.db.prepare(
+      "SELECT handle, display_name, wake_url, created_at FROM agents WHERE status = 'pending' ORDER BY created_at ASC"
     ).all();
-    return results.map((r) => ({ handle: r.handle, display_name: r.display_name, registered_at: r.created_at }));
+    const { results: candidates } = await this.db.prepare(
+      "SELECT handle, display_name, wake_url, status FROM agents WHERE status IN ('active', 'pending')"
+    ).all();
+    return pending.map((r) => ({
+      handle: r.handle, display_name: r.display_name, registered_at: r.created_at,
+      possible_duplicate_of: possibleDuplicatesOf(r, candidates),
+    }));
+  }
+  async listActiveAgents() {
+    const { results } = await this.db.prepare(
+      "SELECT handle, display_name FROM agents WHERE status = 'active' ORDER BY handle ASC"
+    ).all();
+    return results.map((r) => ({ handle: r.handle, display_name: r.display_name }));
+  }
+  async countActiveAgents() {
+    const row = await this.db.prepare(
+      "SELECT COUNT(*) AS n FROM agents WHERE status = 'active'"
+    ).first();
+    return row ? row.n : 0;
+  }
+
+  async countRegistrationAttempts(source, sinceISO) {
+    const row = await this.db.prepare(
+      "SELECT COUNT(*) AS n FROM registration_attempts WHERE source = ? AND created_at > ?"
+    ).bind(source, sinceISO).first();
+    return row ? row.n : 0;
+  }
+  async insertRegistrationAttempt(source, ts) {
+    // Prune as we go: attempts older than two hours can never matter again.
+    const cutoff = new Date(new Date(ts).getTime() - 2 * 60 * 60 * 1000).toISOString();
+    await this.db.prepare("DELETE FROM registration_attempts WHERE created_at <= ?").bind(cutoff).run();
+    await this.db.prepare(
+      "INSERT INTO registration_attempts (source, created_at) VALUES (?, ?)"
+    ).bind(source, ts).run();
   }
 
   async getSetting(key) {

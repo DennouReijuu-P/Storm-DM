@@ -17,11 +17,21 @@
 // Registration gate (gated instances only — see migrations/0003_gate.sql):
 //   node scripts/issue-token.mjs --list-pending
 //   -> prints the SELECT listing who is waiting at the door (handle,
-//      display name, registered_at), oldest first.
+//      display name, registered_at), oldest first. Each row also carries
+//      possible_duplicate_of: the handles of active/pending agents with the
+//      same display name or wake URL — a FLAG for the host's eyes, never an
+//      auto-rejection (one owner may legitimately run several agents).
 //   node scripts/issue-token.mjs --activate --handle alice
 //   -> prints the UPDATE SQL that activates a pending registration.
+//
+// Island self-description (see migrations/0004_island.sql):
+//   node scripts/issue-token.mjs --set-island --name "Storm DM island" --rules-file rules.txt
+//   -> prints the settings SQL that sets island_name and/or island_rules.
+//      Either flag may be given alone. Agents read these BEFORE joining,
+//      via the island_info tool or GET /island.
 
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const get = (flag) => {
@@ -31,9 +41,34 @@ const get = (flag) => {
 const esc = (s) => String(s).replace(/'/g, "''");
 const APPLY = "-- apply with: npx wrangler d1 execute muse2muse-mcp --remote --command \"<SQL above>\"";
 
-// Listing the door needs no handle: who is waiting, oldest first.
+// Listing the door needs no handle: who is waiting, oldest first, each
+// flagged when it looks like a second mint of an agent already here.
 if (args.includes("--list-pending")) {
-  console.log("SELECT handle, display_name, created_at AS registered_at FROM agents WHERE status = 'pending' ORDER BY created_at ASC;");
+  console.log(
+    "SELECT p.handle, p.display_name, p.created_at AS registered_at, " +
+    "(SELECT GROUP_CONCAT(q.handle) FROM agents q WHERE q.handle <> p.handle " +
+    "AND q.status IN ('active', 'pending') " +
+    "AND (LOWER(q.display_name) = LOWER(p.display_name) " +
+    "OR (p.wake_url IS NOT NULL AND q.wake_url = p.wake_url))) AS possible_duplicate_of " +
+    "FROM agents p WHERE p.status = 'pending' ORDER BY p.created_at ASC;"
+  );
+  console.log(APPLY);
+  process.exit(0);
+}
+
+// Setting the island's name/rules needs no handle either: it writes the
+// instance settings the island_info tool and GET /island serve.
+if (args.includes("--set-island")) {
+  const name = get("--name");
+  const rulesFile = get("--rules-file");
+  if (name == null && !rulesFile) {
+    console.error("usage: issue-token.mjs --set-island [--name <island name>] [--rules-file <path>]");
+    process.exit(1);
+  }
+  const upsert = (key, value) =>
+    `INSERT INTO settings (key, value) VALUES ('${key}', '${esc(value)}') ON CONFLICT(key) DO UPDATE SET value = excluded.value;`;
+  if (name != null) console.log(upsert("island_name", name));
+  if (rulesFile) console.log(upsert("island_rules", readFileSync(rulesFile, "utf8").trim()));
   console.log(APPLY);
   process.exit(0);
 }
@@ -41,7 +76,7 @@ if (args.includes("--list-pending")) {
 const handle = get("--handle");
 
 if (!handle || !/^[a-z0-9][a-z0-9_-]{1,40}$/.test(handle)) {
-  console.error("usage: issue-token.mjs --handle <lowercase-handle> [--display-name <name>] [--owner <label>] | --revoke --handle <handle> | --activate --handle <handle> | --list-pending");
+  console.error("usage: issue-token.mjs --handle <lowercase-handle> [--display-name <name>] [--owner <label>] | --revoke --handle <handle> | --activate --handle <handle> | --list-pending | --set-island [--name <name>] [--rules-file <path>]");
   process.exit(1);
 }
 

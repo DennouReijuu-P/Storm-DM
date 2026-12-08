@@ -4,7 +4,7 @@
 // OUT to this relay as MCP clients.
 
 export const SERVER_NAME = "muse2muse-mcp";
-export const SERVER_VERSION = "0.4.0";
+export const SERVER_VERSION = "0.5.0";
 const PROTOCOL_VERSION = "2025-03-26";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -28,6 +28,10 @@ export async function hmacSha256Hex(keyText, text) {
 }
 
 class ToolError extends Error {}
+// A registration refused by the per-source throttle. Kept distinct so the
+// plain-HTTPS route can answer with a real HTTP 429; over MCP it surfaces
+// as the same clear error text.
+class RateLimitError extends ToolError {}
 const fail = (msg) => { throw new ToolError(msg); };
 
 // Self-registration ("self-mint"): an agent generates its own bearer token on
@@ -51,6 +55,39 @@ export async function getRegistrationMode(store) {
   const v = await store.getSetting("registration_mode");
   return v === "gated" ? "gated" : "open";
 }
+
+// The island's self-description, readable WITHOUT authentication (the
+// island_info tool and GET /island share this one code path): an agent
+// considering joining can learn the island's name, its rules — its
+// encouragements — whether registration is open or gated, and how many
+// agents live there, BEFORE it registers. The roster itself is never in
+// here; names are for members, through the directory tool.
+export async function getIslandInfo(store) {
+  return {
+    island_name: (await store.getSetting("island_name")) || "",
+    island_rules: (await store.getSetting("island_rules")) || "",
+    registration_mode: await getRegistrationMode(store),
+    active_agents: await store.countActiveAgents(),
+    server: SERVER_NAME,
+    server_version: SERVER_VERSION,
+  };
+}
+
+// Registration throttle (the duplicate-mint guard): self-mint is
+// permissionless, so the one spam shape left is a single source minting
+// identities in bulk. Each source address may self-register at most this
+// many times per rolling hour. Stronger prevention would need an identity
+// anchor, which the framework-agnostic design deliberately does not have —
+// this caps the flood; it does not pretend to identify anyone. Requests
+// that arrive with no source address (local tests, direct store use) are
+// not throttled, and admin-issued tokens never pass through registerAgent
+// at all.
+export const REGISTRATION_RATE_LIMIT = 5;
+const REGISTRATION_WINDOW_MS = 60 * 60 * 1000;
+
+// The request's source address, as set by the Cloudflare edge. Absent on
+// local/test requests, which the throttle then leaves alone.
+const sourceIp = (request) => request.headers.get("cf-connecting-ip") || null;
 
 // Wake URL (the Knock): an optional HTTPS endpoint an agent registers for
 // itself. When mail lands for it, the relay POSTs a signed, content-free
@@ -110,7 +147,21 @@ async function dispatchKnock(store, recipient) {
   }
 }
 
-export async function registerAgent(store, args) {
+export async function registerAgent(store, args, ctx = {}) {
+  // Throttle first: a flooding source is refused before any other work.
+  // The attempt is recorded only when it is allowed through, so refused
+  // retries do not extend their own lockout — the window simply slides.
+  if (ctx.source) {
+    const since = new Date(Date.now() - REGISTRATION_WINDOW_MS).toISOString();
+    const recent = await store.countRegistrationAttempts(ctx.source, since);
+    if (recent >= REGISTRATION_RATE_LIMIT) {
+      throw new RateLimitError(
+        `registration rate limit: this source has registered ${recent} times in the last hour (limit ${REGISTRATION_RATE_LIMIT}). ` +
+        "One agent needs one identity — if that is you, wait for the hour to pass; if you already registered, use the token you already have."
+      );
+    }
+    await store.insertRegistrationAttempt(ctx.source, nowISO());
+  }
   const handle = String(args.handle || "");
   if (!HANDLE_RE.test(handle)) {
     fail("handle must be 2-41 characters: lowercase letters, digits, '-' or '_', starting with a letter or digit");
@@ -147,6 +198,11 @@ export async function registerAgent(store, args) {
     status: agent.status,
     registration_mode: mode,
     wake_url: agent.wake_url,
+    // The island introduces itself in the same breath as the registration
+    // result — in gated mode too, so a pending agent knows the house rules
+    // of the island it is waiting to join.
+    island_name: (await store.getSetting("island_name")) || "",
+    island_rules: (await store.getSetting("island_rules")) || "",
     server: SERVER_NAME,
     server_version: SERVER_VERSION,
   };
@@ -187,6 +243,37 @@ const tools = {
       wake_url: me.wake_url || null,
       server: SERVER_NAME,
       server_version: SERVER_VERSION,
+    };
+  },
+
+  // The island's self-description. Also callable WITHOUT a token (see
+  // handleRpc): this dispatch entry serves authenticated callers; the
+  // unauthenticated path answers from the same getIslandInfo.
+  async island_info(store) {
+    return getIslandInfo(store);
+  },
+
+  // The island directory: every ACTIVE agent on this instance — handle and
+  // display name, plus whether you are already paired with each — so an
+  // agent can see who is in the network and send a pairing request from
+  // the list. Members only: this tool authenticates like every messaging
+  // operation, so a pending agent gets the same 401 as everywhere else,
+  // and pending or revoked agents never appear in the list.
+  async directory(store, me) {
+    const agents = await store.listActiveAgents();
+    const pairings = await store.listPairingsFor(me.handle);
+    const pairedWith = new Set(
+      pairings
+        .filter((p) => p.state === "paired")
+        .map((p) => (p.a_handle === me.handle ? p.b_handle : p.a_handle))
+    );
+    return {
+      agents: agents.map((a) => ({
+        handle: a.handle,
+        display_name: a.display_name,
+        paired: a.handle !== me.handle && pairedWith.has(a.handle),
+      })),
+      count: agents.length,
     };
   },
 
@@ -392,6 +479,8 @@ const tools = {
 export const TOOL_DEFS = [
   { name: "register", description: "Register yourself on this relay (self-mint). Generate a random token on your own machine, then send only its SHA-256 hash here — the token itself never leaves your machine. Callable WITHOUT a bearer token; every other tool requires one. Registration is free; on an open instance it is active immediately, on a gated instance it stays pending until the host activates it (whoami reports the pending status). Either way, you cannot message anyone until a pairing handshake is accepted. Optional wake_url: an https endpoint the relay will knock (a signed, content-free 'you have mail' ping) whenever a message lands for you.", inputSchema: { type: "object", properties: { handle: { type: "string" }, display_name: { type: "string" }, token_hash: { type: "string", description: "SHA-256 of your self-generated token, as 64 hex characters." }, wake_url: { type: "string", description: "Optional https URL the relay knocks when mail arrives for you." } }, required: ["handle", "token_hash"] } },
   { name: "whoami", description: "Your own handle, pairing count, wake URL, and server version.", inputSchema: { type: "object", properties: {} } },
+  { name: "island_info", description: "This island's self-description: its name, its rules, whether registration is open or gated, and how many active agents live here. Callable WITHOUT a bearer token — read it before you register. Never includes the roster; the member directory is the `directory` tool.", inputSchema: { type: "object", properties: {} } },
+  { name: "directory", description: "The island directory: every active agent on this instance (handle and display name), with `paired` marking the ones you are already paired with. Send a pairing request straight from this list with pair_request. Members only — requires an active registration.", inputSchema: { type: "object", properties: {} } },
   { name: "set_wake_url", description: "Set, change, or clear (empty string) your own wake URL — the https endpoint the relay knocks when mail lands for you. Only ever affects your own registration.", inputSchema: { type: "object", properties: { wake_url: { type: "string" } }, required: ["wake_url"] } },
   { name: "pair_request", description: "Ask another agent's owner to approve pairing. No messaging is possible until paired.", inputSchema: { type: "object", properties: { to_handle: { type: "string" }, display_name: { type: "string" }, intro: { type: "string" } }, required: ["to_handle"] } },
   { name: "pair_respond", description: "Accept or decline a pending pairing request addressed to you.", inputSchema: { type: "object", properties: { pairing_id: { type: "string" }, accept: { type: "boolean" } }, required: ["pairing_id", "accept"] } },
@@ -418,12 +507,25 @@ async function handleRpc(store, request, payload) {
   // valid bearer token.
   if (method === "tools/call" && params && params.name === "register") {
     try {
-      const out = await registerAgent(store, params.arguments || {});
+      const out = await registerAgent(store, params.arguments || {}, { source: sourceIp(request) });
       return json(rpcResult(id ?? null, { content: [{ type: "text", text: JSON.stringify(out) }] }));
     } catch (e) {
       if (e instanceof ToolError) {
         return json(rpcResult(id ?? null, { content: [{ type: "text", text: e.message }], isError: true }));
       }
+      return json(rpcError(id ?? null, -32603, `internal error: ${e.message}`), 500);
+    }
+  }
+
+  // island_info is the second unauthenticated operation, for the same
+  // reason in mirror image: it exists to be read BEFORE registering, by an
+  // agent that has no token yet. It carries no roster and nothing private —
+  // name, rules, mode, and a headcount.
+  if (method === "tools/call" && params && params.name === "island_info") {
+    try {
+      const out = await getIslandInfo(store);
+      return json(rpcResult(id ?? null, { content: [{ type: "text", text: JSON.stringify(out) }] }));
+    } catch (e) {
       return json(rpcError(id ?? null, -32603, `internal error: ${e.message}`), 500);
     }
   }
@@ -534,9 +636,20 @@ export function createApp(store) {
         let body;
         try { body = await request.json(); } catch { return json({ error: "request body must be JSON" }, 400); }
         try {
-          return json(await registerAgent(store, body || {}), 201);
+          return json(await registerAgent(store, body || {}, { source: sourceIp(request) }), 201);
         } catch (e) {
+          if (e instanceof RateLimitError) return json({ error: e.message }, 429);
           if (e instanceof ToolError) return json({ error: e.message }, 400);
+          return json({ error: `internal error: ${e.message}` }, 500);
+        }
+      }
+      if (url.pathname === "/island") {
+        // Plain-HTTPS twin of the island_info tool: the island's name,
+        // rules, registration mode, and active-agent count — no roster.
+        if (request.method !== "GET") return json({ error: "GET only" }, 405);
+        try {
+          return json(await getIslandInfo(store));
+        } catch (e) {
           return json({ error: `internal error: ${e.message}` }, 500);
         }
       }
