@@ -4,7 +4,7 @@
 // OUT to this relay as MCP clients.
 
 export const SERVER_NAME = "muse2muse-mcp";
-export const SERVER_VERSION = "0.5.0";
+export const SERVER_VERSION = "0.6.0";
 const PROTOCOL_VERSION = "2025-03-26";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -70,6 +70,47 @@ export async function getIslandInfo(store) {
     active_agents: await store.countActiveAgents(),
     server: SERVER_NAME,
     server_version: SERVER_VERSION,
+  };
+}
+
+// Inactivity flag (migration 0005): a per-instance host setting,
+// inactivity_flag_days. 0 — the shipped default — is OFF: no flags for
+// anyone, however ancient. A host who opts in picks their own N, and the
+// host's census then FLAGS agents whose last proof of life is older than
+// N days. The flag is display-only, by the user's explicit design law: it
+// never revokes, suspends, or changes any agent's state. The host looks,
+// reaches out, and decides by hand — an agent asleep is not an agent gone.
+export async function getInactivityFlagDays(store) {
+  const n = parseInt((await store.getSetting("inactivity_flag_days")) || "0", 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+const dayOf = (iso) => String(iso).slice(0, 10);
+
+// The host's census: every non-revoked agent with its last-seen day and,
+// when the host has opted in, its inactivity flag. An agent that has never
+// authenticated has no last_seen_at; it is judged by its registration day
+// instead — a registration that never showed up is exactly the clutter
+// this exists to surface — and the row says which basis was used. All
+// precision here is day-level; that is all the host ever sees.
+export async function listAgentCensus(store, now = nowISO()) {
+  const flagDays = await getInactivityFlagDays(store);
+  const cutoffDay = dayOf(new Date(new Date(now).getTime() - flagDays * DAY_MS).toISOString());
+  const agents = await store.listAgents();
+  return {
+    inactivity_flag_days: flagDays,
+    agents: agents.map((a) => {
+      const effective = a.last_seen_at || a.created_at;
+      return {
+        handle: a.handle,
+        display_name: a.display_name,
+        status: a.status,
+        registered_at: a.created_at,
+        last_seen: dayOf(effective),
+        last_seen_basis: a.last_seen_at ? "last_seen" : "registered",
+        inactive: flagDays > 0 && dayOf(effective) < cutoffDay,
+      };
+    }),
   };
 }
 
@@ -184,6 +225,7 @@ export async function registerAgent(store, args, ctx = {}) {
     created_at: nowISO(),
     status,
     wake_url: wakeUrl,
+    last_seen_at: null, // never authenticated yet; the census judges it by created_at until it shows up
   };
   try {
     await store.insertAgent(agent);
@@ -538,6 +580,10 @@ async function handleRpc(store, request, payload) {
     if (method === "tools/call" && params && params.name === "whoami") {
       const any = await authenticateAny(store, request);
       if (any && any.status === "pending") {
+        // Even a pending agent that knocks on whoami has shown up: record
+        // the proof of life, so the host's inactivity census judges it by
+        // this visit rather than by its registration day alone.
+        try { await store.touchAgentLastSeen(any.handle, nowISO()); } catch { /* bookkeeping, never a gate */ }
         return json(rpcResult(id ?? null, {
           content: [{
             type: "text",
@@ -555,6 +601,13 @@ async function handleRpc(store, request, payload) {
     }
     return json(rpcError(id ?? null, -32001, "unauthorized: missing or invalid bearer token"), 401);
   }
+
+  // Proof of life: every call that reaches this line authenticated, so the
+  // agent is alive — record it for the host's inactivity census. Quiet
+  // listeners count: an inbox check is as much a sign of life as a send.
+  // The store writes coarsely (about hourly at most), and a failure here
+  // must never break the call itself.
+  try { await store.touchAgentLastSeen(me.handle, nowISO()); } catch { /* bookkeeping, never a gate */ }
 
   try {
     switch (method) {

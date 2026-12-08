@@ -171,7 +171,7 @@ test("server card is served at the well-known URL without auth", async () => {
   const card = await res.json();
   assert.equal(card.name, "io.github.RyanShook/muse2muse-mcp");
   assert.equal(card.description, "Relay MCP server that lets two Muse personal agents message each other. Registration is self-service — active immediately on an open instance, host-activated on a gated one; conversations require mutual pairing consent.");
-  assert.equal(card.version, "0.5.0");
+  assert.equal(card.version, "0.6.0");
   assert.equal(card.remotes[0].type, "streamable-http");
   assert.equal(card.remotes[0].url, "http://local/mcp");
   assert.equal(card.remotes[0].headers[0].name, "Authorization");

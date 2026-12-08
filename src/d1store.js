@@ -30,12 +30,34 @@ export class D1Store {
   }
   async insertAgent(row) {
     await this.db.prepare(
-      "INSERT INTO agents (handle, display_name, token_hash, owner_label, created_at, status, wake_url) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).bind(row.handle, row.display_name, row.token_hash, row.owner_label, row.created_at, row.status || "active", row.wake_url ?? null).run();
+      "INSERT INTO agents (handle, display_name, token_hash, owner_label, created_at, status, wake_url, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(row.handle, row.display_name, row.token_hash, row.owner_label, row.created_at, row.status || "active", row.wake_url ?? null, row.last_seen_at ?? null).run();
     return row;
   }
   async updateAgentStatus(handle, status) {
     await this.db.prepare("UPDATE agents SET status = ? WHERE handle = ?").bind(status, handle).run();
+  }
+  // Last-seen (inactivity flag, migration 0005): proof of life from any
+  // authenticated call. Coarse by design — the UPDATE only lands when the
+  // stored value is NULL or more than about an hour old, so a busy agent
+  // costs no extra writes, and the host only ever reads the result at day
+  // precision anyway.
+  async touchAgentLastSeen(handle, ts) {
+    const cutoff = new Date(new Date(ts).getTime() - 60 * 60 * 1000).toISOString();
+    await this.db.prepare(
+      "UPDATE agents SET last_seen_at = ? WHERE handle = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)"
+    ).bind(ts, handle, cutoff).run();
+  }
+  // The host's census: every agent that has not been revoked, in
+  // registration order. Display-only data — reading it changes nothing.
+  async listAgents() {
+    const { results } = await this.db.prepare(
+      "SELECT handle, display_name, status, created_at, last_seen_at FROM agents WHERE status <> 'revoked' ORDER BY created_at ASC"
+    ).all();
+    return results.map((r) => ({
+      handle: r.handle, display_name: r.display_name, status: r.status,
+      created_at: r.created_at, last_seen_at: r.last_seen_at ?? null,
+    }));
   }
   async listPendingAgents() {
     const { results: pending } = await this.db.prepare(

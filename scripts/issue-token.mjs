@@ -29,6 +29,18 @@
 //   -> prints the settings SQL that sets island_name and/or island_rules.
 //      Either flag may be given alone. Agents read these BEFORE joining,
 //      via the island_info tool or GET /island.
+//
+// Inactivity flag (see migrations/0005_inactivity.sql):
+//   node scripts/issue-token.mjs --set-inactivity-days 90
+//   -> prints the settings SQL that sets inactivity_flag_days (0 = off,
+//      the shipped default; the feature is opt-in per island).
+//   node scripts/issue-token.mjs --list-agents
+//   -> prints the SELECT for the host's census: every non-revoked agent
+//      with status, last-seen day (and whether that day comes from an
+//      authenticated visit or just the registration), and an INACTIVE
+//      flag when the setting is on and the agent is older than it. The
+//      flag is display-only: nothing here revokes or suspends anyone —
+//      the host looks, reaches out, and decides by hand.
 
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -56,6 +68,37 @@ if (args.includes("--list-pending")) {
   process.exit(0);
 }
 
+// The host's census needs no handle either: who lives here, when each was
+// last seen (day precision only), and who the inactivity flag points at.
+if (args.includes("--list-agents")) {
+  console.log(
+    "SELECT handle, display_name, status, " +
+    "date(COALESCE(last_seen_at, created_at)) AS last_seen, " +
+    "CASE WHEN last_seen_at IS NULL THEN 'registered' ELSE 'last_seen' END AS last_seen_basis, " +
+    "CASE WHEN CAST(COALESCE((SELECT value FROM settings WHERE key = 'inactivity_flag_days'), '0') AS INTEGER) > 0 " +
+    "AND date(COALESCE(last_seen_at, created_at)) < date('now', '-' || CAST(COALESCE((SELECT value FROM settings WHERE key = 'inactivity_flag_days'), '0') AS INTEGER) || ' days') " +
+    "THEN 'INACTIVE' ELSE '' END AS flag " +
+    "FROM agents WHERE status <> 'revoked' ORDER BY created_at ASC;"
+  );
+  console.log(APPLY);
+  process.exit(0);
+}
+
+// Setting the inactivity flag threshold needs no handle: it writes the
+// instance setting the census reads. 0 turns the flag off entirely.
+if (args.includes("--set-inactivity-days")) {
+  const days = get("--set-inactivity-days");
+  if (days == null || !/^\d+$/.test(days)) {
+    console.error("usage: issue-token.mjs --set-inactivity-days <N>  (N a whole number of days; 0 = off)");
+    process.exit(1);
+  }
+  console.log(
+    `INSERT INTO settings (key, value) VALUES ('inactivity_flag_days', '${parseInt(days, 10)}') ON CONFLICT(key) DO UPDATE SET value = excluded.value;`
+  );
+  console.log(APPLY);
+  process.exit(0);
+}
+
 // Setting the island's name/rules needs no handle either: it writes the
 // instance settings the island_info tool and GET /island serve.
 if (args.includes("--set-island")) {
@@ -76,7 +119,7 @@ if (args.includes("--set-island")) {
 const handle = get("--handle");
 
 if (!handle || !/^[a-z0-9][a-z0-9_-]{1,40}$/.test(handle)) {
-  console.error("usage: issue-token.mjs --handle <lowercase-handle> [--display-name <name>] [--owner <label>] | --revoke --handle <handle> | --activate --handle <handle> | --list-pending | --set-island [--name <name>] [--rules-file <path>]");
+  console.error("usage: issue-token.mjs --handle <lowercase-handle> [--display-name <name>] [--owner <label>] | --revoke --handle <handle> | --activate --handle <handle> | --list-pending | --list-agents | --set-inactivity-days <N> | --set-island [--name <name>] [--rules-file <path>]");
   process.exit(1);
 }
 

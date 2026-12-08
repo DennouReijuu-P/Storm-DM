@@ -46,6 +46,28 @@ export class MemStore {
     const a = this.agents.get(handle);
     if (a) a.status = status;
   }
+  // Last-seen (inactivity flag, migration 0005): proof of life from any
+  // authenticated call. Coarse by design — a stored value younger than
+  // about an hour is left alone, so a busy agent costs no extra writes,
+  // and the host only ever reads the result at day precision anyway.
+  async touchAgentLastSeen(handle, ts) {
+    const a = this.agents.get(handle);
+    if (!a) return;
+    if (!a.last_seen_at || new Date(ts).getTime() - new Date(a.last_seen_at).getTime() > 60 * 60 * 1000) {
+      a.last_seen_at = ts;
+    }
+  }
+  // The host's census: every agent that has not been revoked, in
+  // registration order. Display-only data — reading it changes nothing.
+  async listAgents() {
+    return [...this.agents.values()]
+      .filter((a) => a.status !== "revoked")
+      .sort((a, b) => (a.created_at < b.created_at ? -1 : 1))
+      .map((a) => ({
+        handle: a.handle, display_name: a.display_name, status: a.status,
+        created_at: a.created_at, last_seen_at: a.last_seen_at ?? null,
+      }));
+  }
   async listPendingAgents() {
     const all = [...this.agents.values()];
     return all
